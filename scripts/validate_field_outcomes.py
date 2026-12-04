@@ -41,7 +41,12 @@ def load_alerts(path: Path) -> dict[str, dict[str, Any]]:
         for line_number, line in enumerate(source, start=1):
             if not line.strip():
                 continue
-            alert = json.loads(line)
+            try:
+                alert = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"{path}:{line_number} is not valid JSON") from error
+            if not isinstance(alert, dict):
+                raise ValueError(f"{path}:{line_number} must be a JSON object")
             alert_id = alert.get("alert_id")
             if not alert_id or alert_id in alerts:
                 raise ValueError(f"{path}:{line_number} has a missing or duplicate alert_id")
@@ -79,6 +84,10 @@ def load_and_validate_outcomes(path: Path, alerts: dict[str, dict[str, Any]]) ->
             if training_eligible not in {"true", "false"}:
                 rejected["invalid_training_eligibility"] += 1
                 continue
+            if outcome == "inconclusive" and training_eligible == "true":
+                # An inconclusive investigation has no established label to learn from.
+                rejected["inconclusive_outcome_marked_training_eligible"] += 1
+                continue
             if not row["reviewer_id"].strip() or not row["evidence_reference"].strip():
                 rejected["missing_reviewer_or_evidence_reference"] += 1
                 continue
@@ -87,6 +96,15 @@ def load_and_validate_outcomes(path: Path, alerts: dict[str, dict[str, Any]]) ->
             except ValueError:
                 rejected["invalid_reviewed_at"] += 1
                 continue
+            alert_period_end = alert.get("period_end_utc")
+            if alert_period_end:
+                try:
+                    alert_end = parse_timestamp(alert_period_end)
+                except ValueError as error:
+                    raise ValueError(f"Alert {alert['alert_id']!r} has an invalid period_end_utc") from error
+                if reviewed_at < alert_end:
+                    rejected["reviewed_before_alert_period_end"] += 1
+                    continue
             outcomes.append(
                 {
                     "review_id": review_id,
@@ -104,6 +122,15 @@ def load_and_validate_outcomes(path: Path, alerts: dict[str, dict[str, Any]]) ->
                 }
             )
         return outcomes, rejected
+
+
+def conflicting_training_labels(outcomes: list[dict[str, Any]]) -> list[str]:
+    """Alert IDs whose training-eligible reviews disagree; these need adjudication before training."""
+    labels_by_alert: dict[str, set[str]] = {}
+    for outcome in outcomes:
+        if outcome["training_eligible"]:
+            labels_by_alert.setdefault(outcome["alert_id"], set()).add(outcome["outcome"])
+    return sorted(alert_id for alert_id, labels in labels_by_alert.items() if len(labels) > 1)
 
 
 def main() -> int:
@@ -127,6 +154,7 @@ def main() -> int:
         "rejections": dict(sorted(rejections.items())),
         "outcomes_by_type": dict(sorted(Counter(outcome["outcome"] for outcome in outcomes).items())),
         "training_eligible_outcomes": sum(outcome["training_eligible"] for outcome in outcomes),
+        "alerts_with_conflicting_training_labels": conflicting_training_labels(outcomes),
         "safety": "Outcome labels represent recorded human review, not a legal or enforcement determination made by the system.",
     }
     (output_dir / "field_validation_run_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")

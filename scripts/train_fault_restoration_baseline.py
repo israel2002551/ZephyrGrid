@@ -68,7 +68,7 @@ def main() -> int:
     usable = data.loc[(timestamps.notna()) & (labels.map(len) == 1)].copy()
     usable["_reported_at"] = pandas.to_datetime(usable["reported_at_local"])
     usable["_target"] = usable[TARGET_COLUMN].map(lambda value: split_labels(value)[0])
-    usable = usable.sort_values("_reported_at").reset_index(drop=True)
+    usable = usable.sort_values(["_reported_at", "source_row_number"], kind="stable").reset_index(drop=True)
     cutoff = int(len(usable) * args.train_fraction)
     train_data = usable.iloc[:cutoff].copy()
     test_data = usable.iloc[cutoff:].copy()
@@ -98,7 +98,8 @@ def main() -> int:
         "source": str(SOURCE_PATH.relative_to(WORKSPACE_ROOT)).replace("\\", "/"),
         "model_artifact": str(MODEL_PATH.relative_to(WORKSPACE_ROOT)).replace("\\", "/"),
         "split": {
-            "method": "chronological 80/20 holdout",
+            "method": f"chronological {args.train_fraction:.0%}/{1 - args.train_fraction:.0%} holdout",
+            "train_fraction": args.train_fraction,
             "train_rows": int(len(train_data)),
             "test_rows": int(len(test_data)),
             "train_last_reported_at": train_data["_reported_at"].max().isoformat(),

@@ -12,13 +12,14 @@ from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_RULES_PATH = WORKSPACE_ROOT / "configs" / "meter_integrity_rules.json"
 DEFAULT_OUTPUT_DIR = WORKSPACE_ROOT / "data" / "outputs" / "meter_integrity"
 REQUIRED_COLUMNS = {"event_id", "device_id", "asset_id", "observed_at", "event_type", "quality_status"}
+VALID_SEVERITIES = {"medium", "high", "critical"}
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,7 @@ def make_alert(
     rule: str,
     window_start: datetime,
     window_end: datetime,
+    methodology: str,
     extra_evidence: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     evidence: dict[str, Any] = {
@@ -115,7 +117,7 @@ def make_alert(
         "asset_id": event.asset_id,
         "period_start_utc": window_start.isoformat(),
         "period_end_utc": window_end.isoformat(),
-        "methodology": "meter_integrity_rules_v1",
+        "methodology": methodology,
         "confidence": "1.0",
         "evidence_json": json.dumps(evidence, sort_keys=True),
         "recommended_action": "Review device diagnostics, communications history, topology, and authorised field evidence before deciding the cause.",
@@ -129,41 +131,82 @@ def rolling_threshold_alerts(
     severity: str,
     window_minutes: int,
     minimum_events: int,
+    methodology: str,
 ) -> list[dict[str, str]]:
+    """Emit one alert per episode: a maximal run of events during which the rolling-window rule holds.
+
+    Each event contributes to at most one alert, so a sustained burst yields a
+    single alert carrying all of its source events instead of one alert per event.
+    """
     alerts: list[dict[str, str]] = []
     per_device: dict[str, list[MeterEvent]] = defaultdict(list)
     for event in events:
         if event.event_type == event_type:
             per_device[event.device_id].append(event)
+
+    def close_episode(episode: list[MeterEvent]) -> None:
+        alerts.append(
+            make_alert(
+                alert_type=alert_type,
+                severity=severity,
+                event=episode[-1],
+                evidence_event_ids=[item.event_id for item in episode],
+                rule=f"{minimum_events}+ {event_type} events within {window_minutes} minutes",
+                window_start=episode[0].observed_at,
+                window_end=episode[-1].observed_at,
+                methodology=methodology,
+            )
+        )
+
     for device_events in per_device.values():
-        device_events.sort(key=lambda item: item.observed_at)
+        device_events.sort(key=lambda item: (item.observed_at, item.event_id))
         window: deque[MeterEvent] = deque()
-        last_alert_end: datetime | None = None
+        episode: list[MeterEvent] | None = None
         for event in device_events:
             window.append(event)
             cutoff = event.observed_at - timedelta(minutes=window_minutes)
             while window and window[0].observed_at < cutoff:
                 window.popleft()
-            if len(window) >= minimum_events and (last_alert_end is None or event.observed_at > last_alert_end):
-                event_ids = [item.event_id for item in window]
-                alerts.append(
-                    make_alert(
-                        alert_type=alert_type,
-                        severity=severity,
-                        event=event,
-                        evidence_event_ids=event_ids,
-                        rule=f"{minimum_events}+ {event_type} events within {window_minutes} minutes",
-                        window_start=window[0].observed_at,
-                        window_end=event.observed_at,
-                    )
-                )
-                last_alert_end = event.observed_at
+            if len(window) >= minimum_events:
+                if episode is None:
+                    episode = list(window)
+                else:
+                    episode.append(event)
+            elif episode is not None:
+                close_episode(episode)
+                episode = None
+                # Every earlier event still in the window belonged to the closed episode.
+                window = deque([event])
+        if episode is not None:
+            close_episode(episode)
     return alerts
+
+
+def validate_rules(rules: dict[str, Any]) -> None:
+    required = (
+        "methodology", "direct_tamper_event_types", "direct_tamper_severity", "reset_window_minutes",
+        "minimum_resets_per_window", "authentication_window_minutes", "minimum_authentication_failures_per_window",
+        "minimum_missing_reading_gap_minutes",
+    )
+    missing = [key for key in required if key not in rules]
+    if missing:
+        raise ValueError(f"Meter integrity rules are missing: {', '.join(missing)}")
+    if rules["direct_tamper_severity"] not in VALID_SEVERITIES:
+        raise ValueError(f"direct_tamper_severity must be one of {sorted(VALID_SEVERITIES)}")
+    if not isinstance(rules["direct_tamper_event_types"], list):
+        raise ValueError("direct_tamper_event_types must be a list")
+    for key in ("reset_window_minutes", "authentication_window_minutes", "minimum_missing_reading_gap_minutes"):
+        if int(rules[key]) <= 0:
+            raise ValueError(f"{key} must be positive")
+    for key in ("minimum_resets_per_window", "minimum_authentication_failures_per_window"):
+        if int(rules[key]) < 2:
+            raise ValueError(f"{key} must be at least 2 for a repetition rule")
 
 
 def detect_alerts(events: list[MeterEvent], rules: dict[str, Any]) -> list[dict[str, str]]:
     alerts: list[dict[str, str]] = []
-    direct_tamper_types = set(rules["direct_tamper_event_types"])
+    methodology = rules["methodology"]
+    direct_tamper_types = {event_type.strip().lower() for event_type in rules["direct_tamper_event_types"]}
     for event in events:
         if event.event_type in direct_tamper_types:
             alerts.append(
@@ -175,6 +218,7 @@ def detect_alerts(events: list[MeterEvent], rules: dict[str, Any]) -> list[dict[
                     rule=f"direct tamper event: {event.event_type}",
                     window_start=event.observed_at,
                     window_end=event.observed_at,
+                    methodology=methodology,
                 )
             )
     alerts.extend(
@@ -185,6 +229,7 @@ def detect_alerts(events: list[MeterEvent], rules: dict[str, Any]) -> list[dict[
             "medium",
             int(rules["reset_window_minutes"]),
             int(rules["minimum_resets_per_window"]),
+            methodology,
         )
     )
     alerts.extend(
@@ -195,6 +240,7 @@ def detect_alerts(events: list[MeterEvent], rules: dict[str, Any]) -> list[dict[
             "high",
             int(rules["authentication_window_minutes"]),
             int(rules["minimum_authentication_failures_per_window"]),
+            methodology,
         )
     )
     readings_by_device: dict[str, list[MeterEvent]] = defaultdict(list)
@@ -216,6 +262,7 @@ def detect_alerts(events: list[MeterEvent], rules: dict[str, Any]) -> list[dict[
                         rule=f"reading gap >= {minimum_gap} minutes",
                         window_start=previous.observed_at,
                         window_end=current.observed_at,
+                        methodology=methodology,
                         extra_evidence={"gap_minutes": gap_minutes},
                     )
                 )
@@ -240,6 +287,7 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     args = parser.parse_args()
     rules = json.loads(args.rules.read_text(encoding="utf-8"))
+    validate_rules(rules)
     events, rejections = read_events(args.events)
     alerts = detect_alerts(events, rules)
     output_dir = args.output_dir.resolve()

@@ -8,6 +8,7 @@ switches, restoration, billing, or enforcement actions.
 from __future__ import annotations
 
 import argparse
+import bisect
 import csv
 import hashlib
 import json
@@ -157,19 +158,27 @@ def load_measurements(rows: Iterable[dict[str, str]], configured_interval: int) 
 
 def load_relationships(rows: Iterable[dict[str, str]]) -> list[Relationship]:
     relationships: list[Relationship] = []
-    for row in rows:
+    for row_number, row in enumerate(rows, start=2):
         parent_type = row["parent_asset_type"].strip().lower()
         child_type = row["child_asset_type"].strip().lower()
         if (parent_type, child_type) not in {("feeder", "transformer"), ("transformer", "meter")}:
             continue
+        parent_id = row["parent_asset_id"].strip()
+        child_id = row["child_asset_id"].strip()
+        if not parent_id or not child_id:
+            raise ValueError(f"topology row {row_number} is missing parent_asset_id or child_asset_id")
+        valid_from = parse_timestamp(row["valid_from"], f"topology row {row_number} valid_from")
+        valid_to = optional_timestamp(row["valid_to"], f"topology row {row_number} valid_to")
+        if valid_to is not None and valid_to <= valid_from:
+            raise ValueError(f"topology row {row_number} has valid_to at or before valid_from")
         relationships.append(
             Relationship(
-                parent_asset_id=row["parent_asset_id"].strip(),
+                parent_asset_id=parent_id,
                 parent_asset_type=parent_type,
-                child_asset_id=row["child_asset_id"].strip(),
+                child_asset_id=child_id,
                 child_asset_type=child_type,
-                valid_from=parse_timestamp(row["valid_from"], "valid_from"),
-                valid_to=optional_timestamp(row["valid_to"], "valid_to"),
+                valid_from=valid_from,
+                valid_to=valid_to,
             )
         )
     return relationships
@@ -186,6 +195,54 @@ def active_topology(relationships: Iterable[Relationship], timestamp: datetime) 
         else:
             meters_by_transformer[relationship.parent_asset_id].add(relationship.child_asset_id)
     return feeder_by_transformer, meters_by_transformer
+
+
+class TopologyTimeline:
+    """Resolve the active topology per interval, recomputing only when a mapping starts or ends.
+
+    The active set only changes at a valid_from/valid_to boundary, so every
+    timestamp between two consecutive boundaries shares one topology.
+    """
+
+    def __init__(self, relationships: list[Relationship]) -> None:
+        self._relationships = relationships
+        self._boundaries = sorted(
+            {relationship.valid_from for relationship in relationships}
+            | {relationship.valid_to for relationship in relationships if relationship.valid_to is not None}
+        )
+        self._cache: dict[int, tuple[dict[str, str], dict[str, set[str]], dict[str, set[str]]]] = {}
+
+    def at(self, timestamp: datetime) -> tuple[dict[str, str], dict[str, set[str]], dict[str, set[str]]]:
+        segment = bisect.bisect_right(self._boundaries, timestamp)
+        if segment not in self._cache:
+            feeder_by_transformer, meters_by_transformer = active_topology(self._relationships, timestamp)
+            transformers_by_meter: dict[str, set[str]] = defaultdict(set)
+            for transformer_id, meter_ids in meters_by_transformer.items():
+                for meter_id in meter_ids:
+                    transformers_by_meter[meter_id].add(transformer_id)
+            self._cache[segment] = (feeder_by_transformer, meters_by_transformer, transformers_by_meter)
+        return self._cache[segment]
+
+
+def validate_rules(rules: dict[str, Any]) -> None:
+    required = (
+        "methodology", "interval_minutes", "expected_technical_loss_rate", "minimum_upstream_energy_kwh",
+        "minimum_meter_coverage", "minimum_unexplained_energy_kwh", "minimum_unexplained_energy_ratio", "severity_thresholds",
+    )
+    missing = [key for key in required if key not in rules]
+    if missing:
+        raise ValueError(f"Reconciliation rules are missing: {', '.join(missing)}")
+    thresholds = rules["severity_thresholds"]
+    if not isinstance(thresholds, dict) or not {"medium", "high", "critical"} <= set(thresholds):
+        raise ValueError("severity_thresholds must define medium, high, and critical")
+    if int(rules["interval_minutes"]) <= 0:
+        raise ValueError("interval_minutes must be positive")
+    if not 0 <= float(rules["expected_technical_loss_rate"]) < 1:
+        raise ValueError("expected_technical_loss_rate must be in [0, 1)")
+    if not 0 <= float(rules["minimum_meter_coverage"]) <= 1:
+        raise ValueError("minimum_meter_coverage must be in [0, 1]")
+    if not float(thresholds["medium"]) <= float(thresholds["high"]) <= float(thresholds["critical"]):
+        raise ValueError("severity_thresholds must satisfy medium <= high <= critical")
 
 
 def severity(ratio: float, thresholds: dict[str, float]) -> str:
@@ -218,28 +275,33 @@ def reconcile(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     interval_minutes = int(rules["interval_minutes"])
     methodology = rules["methodology"]
-    records_by_bucket_asset: dict[tuple[datetime, str], list[Measurement]] = defaultdict(list)
+    # Index by interval first so each interval only touches its own records (linear, not quadratic, in input size).
+    records_by_bucket: dict[datetime, dict[str, list[Measurement]]] = defaultdict(lambda: defaultdict(list))
     for measurement in measurements:
         bucket = floor_to_interval(measurement.observed_at, interval_minutes)
-        records_by_bucket_asset[(bucket, measurement.asset_id)].append(measurement)
+        records_by_bucket[bucket][measurement.asset_id].append(measurement)
 
-    buckets = sorted({bucket for bucket, _ in records_by_bucket_asset})
+    topology = TopologyTimeline(relationships)
     balance_rows: list[dict[str, Any]] = []
     alert_rows: list[dict[str, Any]] = []
-    for bucket in buckets:
-        feeder_by_transformer, meters_by_transformer = active_topology(relationships, bucket)
+    for bucket in sorted(records_by_bucket):
+        records_by_asset = records_by_bucket[bucket]
+        feeder_by_transformer, meters_by_transformer, transformers_by_meter = topology.at(bucket)
         upstream_transformers = {
-            asset_id
-            for (record_bucket, asset_id), records in records_by_bucket_asset.items()
-            if record_bucket == bucket and records[0].asset_type == "transformer"
+            asset_id for asset_id, records in records_by_asset.items() if records[0].asset_type == "transformer"
         }
-        for transformer_id in sorted(upstream_transformers):
-            upstream_records = records_by_bucket_asset[(bucket, transformer_id)]
+        # Transformers whose mapped meters reported but which have no upstream reading would otherwise be invisible.
+        transformers_missing_upstream = {
+            transformer_id
+            for transformer_id, meter_ids in meters_by_transformer.items()
+            if transformer_id not in upstream_transformers and any(meter_id in records_by_asset for meter_id in meter_ids)
+        }
+        for transformer_id in sorted(upstream_transformers | transformers_missing_upstream):
+            upstream_records = records_by_asset.get(transformer_id, []) if transformer_id in upstream_transformers else []
             upstream_energy = sum(record.value_kwh for record in upstream_records)
             expected_meters = meters_by_transformer.get(transformer_id, set())
-            meter_records = {
-                meter_id: records_by_bucket_asset.get((bucket, meter_id), []) for meter_id in expected_meters
-            }
+            meter_records = {meter_id: records_by_asset.get(meter_id, []) for meter_id in expected_meters}
+            shared_meters = sorted(meter_id for meter_id in expected_meters if len(transformers_by_meter[meter_id]) > 1)
             observed_meter_ids = {meter_id for meter_id, records in meter_records.items() if records}
             downstream_energy = sum(record.value_kwh for records in meter_records.values() for record in records)
             duplicate_upstream_records = max(0, len(upstream_records) - 1)
@@ -251,8 +313,15 @@ def reconcile(
             unexplained_energy = upstream_energy - downstream_energy - expected_loss
             unexplained_ratio = unexplained_energy / upstream_energy if upstream_energy else 0.0
             quality_reasons: list[str] = []
+            if not upstream_records:
+                quality_reasons.append("missing_upstream_measurement")
+            elif downstream_energy > upstream_energy:
+                quality_reasons.append("downstream_exceeds_upstream")
             if not expected_meter_count:
                 quality_reasons.append("no_active_meter_topology")
+            if shared_meters:
+                # The same meter energy would be counted under more than one transformer.
+                quality_reasons.append("meter_mapped_to_multiple_transformers")
             if duplicate_upstream_records:
                 quality_reasons.append("duplicate_upstream_measurement")
             if duplicate_meter_records:
@@ -330,6 +399,7 @@ def main() -> int:
     args = parser.parse_args()
 
     rules = json.loads(args.rules.read_text(encoding="utf-8"))
+    validate_rules(rules)
     raw_measurements = read_csv(args.measurements, MEASUREMENT_COLUMNS)
     raw_topology = read_csv(args.topology, TOPOLOGY_COLUMNS)
     measurements, rejections = load_measurements(raw_measurements, int(rules["interval_minutes"]))
@@ -349,7 +419,14 @@ def main() -> int:
             "topology_rows": len(raw_topology),
             "accepted_relevant_relationships": len(relationships),
         },
-        "outputs": {"balance_intervals": len(balance_rows), "investigation_alerts": len(alert_rows)},
+        "outputs": {
+            "balance_intervals": len(balance_rows),
+            "suspect_balance_intervals": sum(row["quality_status"] == "suspect" for row in balance_rows),
+            "suspect_reasons": dict(
+                sorted(Counter(reason for row in balance_rows for reason in row["quality_reasons"].split(";") if reason).items())
+            ),
+            "investigation_alerts": len(alert_rows),
+        },
         "safety": "Alerts require human investigation. The workflow has no switching, billing, or enforcement action.",
     }
     (output_dir / "reconciliation_run_report.json").write_text(json.dumps(run_report, indent=2), encoding="utf-8")

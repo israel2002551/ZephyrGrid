@@ -161,6 +161,7 @@ def condition_alert(
     alert_type: str,
     severity: str,
     evidence: dict[str, Any],
+    methodology: str,
 ) -> dict[str, str]:
     return {
         "alert_id": stable_alert_id(measurement, alert_type),
@@ -172,7 +173,7 @@ def condition_alert(
         "phase": measurement.phase,
         "period_start_utc": measurement.observed_at.isoformat(),
         "period_end_utc": measurement.observed_at.isoformat(),
-        "methodology": "electrical_condition_rules_v1",
+        "methodology": methodology,
         "confidence": "1.0",
         "evidence_json": json.dumps(
             {"source_measurement_id": measurement.measurement_id, "engineering_limit_source": asset_limit.source_reference, **evidence},
@@ -185,6 +186,7 @@ def condition_alert(
 def detect_conditions(measurements: list[Measurement], limits: dict[str, AssetLimit], rules: dict[str, Any]) -> tuple[list[dict[str, str]], Counter[str]]:
     alerts: list[dict[str, str]] = []
     skipped: Counter[str] = Counter()
+    methodology = rules["methodology"]
     for measurement in measurements:
         asset_limit = limits.get(measurement.asset_id)
         if asset_limit is None:
@@ -210,6 +212,7 @@ def detect_conditions(measurements: list[Measurement], limits: dict[str, AssetLi
                             "minimum_voltage_pu": asset_limit.min_voltage_pu,
                             "maximum_voltage_pu": asset_limit.max_voltage_pu,
                         },
+                        methodology,
                     )
                 )
         else:
@@ -223,9 +226,20 @@ def detect_conditions(measurements: list[Measurement], limits: dict[str, AssetLi
                         "current_overload",
                         severity,
                         {"measurement_value_a": measurement.value, "maximum_current_a": asset_limit.max_current_a, "current_ratio": ratio},
+                        methodology,
                     )
                 )
     return alerts, skipped
+
+
+def validate_rules(rules: dict[str, Any]) -> None:
+    missing = [key for key in ("methodology", "voltage_critical_deviation_pu", "current_critical_ratio") if key not in rules]
+    if missing:
+        raise ValueError(f"Electrical condition rules are missing: {', '.join(missing)}")
+    if not 0 < float(rules["voltage_critical_deviation_pu"]) < 1:
+        raise ValueError("voltage_critical_deviation_pu must be between zero and one")
+    if float(rules["current_critical_ratio"]) <= 1:
+        raise ValueError("current_critical_ratio must be greater than one")
 
 
 def write_csv(path: Path, rows: list[dict[str, str]]) -> None:
@@ -247,6 +261,7 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     args = parser.parse_args()
     rules = json.loads(args.rules.read_text(encoding="utf-8"))
+    validate_rules(rules)
     limits = load_asset_limits(read_csv(args.asset_limits, LIMIT_COLUMNS))
     measurements, rejections = load_measurements(read_csv(args.measurements, MEASUREMENT_COLUMNS))
     alerts, skipped = detect_conditions(measurements, limits, rules)

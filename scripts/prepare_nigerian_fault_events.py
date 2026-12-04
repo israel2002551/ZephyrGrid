@@ -185,6 +185,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (FileNotFoundError, RuntimeError, zipfile.BadZipFile, element_tree.ParseError) as error:
+    except (FileNotFoundError, KeyError, RuntimeError, ValueError, zipfile.BadZipFile, element_tree.ParseError) as error:
         print(f"Fault-event preparation failed: {error}", file=sys.stderr)
         raise SystemExit(1) from error

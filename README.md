@@ -31,13 +31,20 @@ real operations.
 - `scripts/` — reproducible data, model, and alert workflows.
 - `tests/` — behavioural safety and alert-evidence tests.
 
+## Requirements
+
+Python 3.11 or newer (the scripts use `datetime.UTC`), plus `pip install -r requirements.txt`.
+
 ## Run checks
 
 ```powershell
 python -m unittest discover -s tests -p "test_*.py" -v
-python scripts/profile_raw_datasets.py
 python scripts/build_model_registry.py
 ```
+
+`python scripts/profile_raw_datasets.py` additionally needs the raw downloads in
+`data/raw/` (see `data/SOURCES.md`) and 7-Zip on `PATH`; `data/raw/` is not
+committed, so it cannot run on a fresh clone.
 
 ## Build benchmarks
 

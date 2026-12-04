@@ -20,6 +20,9 @@ REQUIRED_COLUMNS = {
     "methodology", "confidence", "evidence_json", "recommended_action",
 }
 VALID_SEVERITIES = {"medium", "high", "critical"}
+# Component-specific context carried into the feed when present (e.g. phase for electrical alerts).
+OPTIONAL_CONTEXT_COLUMNS = ("feeder_id", "device_id", "asset_type", "phase")
+NON_EMPTY_COLUMNS = ("alert_id", "alert_type", "asset_id", "methodology")
 
 
 def parse_timestamp(value: str, name: str) -> datetime:
@@ -44,6 +47,9 @@ def read_alerts(path: Path) -> list[dict[str, Any]]:
             raise ValueError(f"{path} is missing required alert columns: {', '.join(missing)}")
         alerts: list[dict[str, Any]] = []
         for row_number, row in enumerate(reader, start=2):
+            blank = [column for column in NON_EMPTY_COLUMNS if not (row[column] or "").strip()]
+            if blank:
+                raise ValueError(f"{path}:{row_number} has empty {', '.join(blank)}")
             if row["alert_state"] != "investigation_required":
                 raise ValueError(f"{path}:{row_number} has forbidden alert_state {row['alert_state']!r}")
             if row["severity"] not in VALID_SEVERITIES:
@@ -71,8 +77,7 @@ def read_alerts(path: Path) -> list[dict[str, Any]]:
                     "alert_state": row["alert_state"],
                     "severity": row["severity"],
                     "asset_id": row["asset_id"],
-                    "feeder_id": row.get("feeder_id") or None,
-                    "device_id": row.get("device_id") or None,
+                    **{column: row.get(column) or None for column in OPTIONAL_CONTEXT_COLUMNS},
                     "period_start_utc": start.isoformat(),
                     "period_end_utc": end.isoformat(),
                     "methodology": row["methodology"],

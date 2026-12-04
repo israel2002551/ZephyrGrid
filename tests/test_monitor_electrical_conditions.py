@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -34,7 +35,7 @@ class ElectricalConditionTest(unittest.TestCase):
                     {"measurement_id": "v-ok", "asset_id": "T-1", "asset_type": "transformer", "measurement_type": "voltage_v", "measurement_value": "240", "measurement_unit": "v", "phase": "b", "observed_at": "2026-01-01T00:00:00Z", "quality_status": "valid"},
                     {"measurement_id": "bad", "asset_id": "T-1", "asset_type": "transformer", "measurement_type": "current_a", "measurement_value": "200", "measurement_unit": "a", "phase": "a", "observed_at": "2026-01-01T00:00:00Z", "quality_status": "invalid"},
                 ])
-            completed = subprocess.run(["python", str(SCRIPT), "--measurements", str(measurements), "--asset-limits", str(limits), "--output-dir", str(output)], check=True, capture_output=True, text=True)
+            completed = subprocess.run([sys.executable, str(SCRIPT), "--measurements", str(measurements), "--asset-limits", str(limits), "--output-dir", str(output)], check=True, capture_output=True, text=True)
             self.assertIn("Generated 2 investigation alerts", completed.stdout)
             with (output / "electrical_condition_alerts.csv").open(encoding="utf-8", newline="") as source:
                 alerts = list(csv.DictReader(source))
@@ -43,6 +44,7 @@ class ElectricalConditionTest(unittest.TestCase):
             self.assertEqual({alert["severity"] for alert in alerts}, {"critical"})
             self.assertTrue(all(alert["alert_state"] == "investigation_required" for alert in alerts))
             self.assertEqual(report["inputs"]["measurement_rejections"]["non_valid_quality_status"], 1)
+            self.assertEqual({alert["methodology"] for alert in alerts}, {report["methodology"]})
 
 
 if __name__ == "__main__":
